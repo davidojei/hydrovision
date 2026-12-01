@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Secrets
+.env
+*.json.key
+
+# Data and model files are too big for git
+data/raw/*
+data/processed/*
+models/*
+outputs/maps/*
+!**/.gitkeep
+
+# Web
+web/node_modules/
+web/.next/
+web/.env.local
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
