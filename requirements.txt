@@ -1,0 +1,15 @@
+# Core: data, training, evaluation
+torch
+torchvision
+segmentation-models-pytorch
+albumentations
+rasterio
+geopandas
+numpy
+pandas
+scikit-learn
+lightgbm
+matplotlib
+earthengine-api
+geemap
+pytest

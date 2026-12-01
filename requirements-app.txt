@@ -1,0 +1,7 @@
+# Lightweight: runs the click-to-check demo on a CPU-only machine
+streamlit
+folium
+streamlit-folium
+rasterio
+numpy
+pandas
