@@ -20,26 +20,70 @@ What low HAND means for flood risk, and what is simplified in cell [8]:Low HAND 
 What are the three things a GeoTIFF holds, besides the numbers themselves?Coordinate Reference System (CRS): Defines the map projection or geographic datum (e.g., EPSG:4326 degrees vs. EPSG:32632 UTM Zone 32N metres).Affine Geotransform (transform): Anchors the top-left corner (west, north) on Earth and defines the pixel width and height so any (row, col) maps to real coordinates.Raster Structural Metadata: Band count, data type (float32, uint8), grid dimensions (width, height), bounding box, and the nodata sentinel value (e.g., -9999).Why can't you measure flooded area in square kilometres directly from a file in EPSG:4326?EPSG:4326 stores coordinates in angular degrees, not linear metres. One degree of latitude is roughly 110.6 km, while one degree of longitude shrinks by $\cos(\text{latitude})$ (111.32 km × cos(7.8°) ≈ 110.3 km at Lokoja), and varies across latitudes—so counting pixels in EPSG:4326 cannot give true equal-area measurements until reprojected to a metric CRS like UTM Zone 32N (EPSG:32632).What does src.index(lon, lat) do, and how will the web app use that idea?src.index(lon, lat) inverts the raster's affine geotransform to convert a geographic (longitude, latitude) pair into integer (row, col) array indices. When a user clicks any point on the interactive Lokoja web map, the backend passes the click's (lon, lat) into src.index() to sample elevation, HAND, and Sentinel-1 flood history in milliseconds.In your own words, what does low HAND tell you about flood risk? What is wrong with the simple version compared with real HAND?Low HAND measures how few metres above the nearest drainage channel a location sits—meaning a small rise in river stage will overtop the banks and inundate it first (such as Ganaja at 0.0 m HAND).Simple Euclidean distance vs. real HAND: The synthetic ndimage.distance_transform_edt version measures straight-line horizontal distance to the nearest river pixel, ignoring ridges, levees, or hills in between; real HAND (like MERIT Hydro) traces actual hydrological flow paths downhill along the DEM so a spot behind a high ridge is properly recognized as draining elsewhere rather than falsely linked to a nearby river channel.(Final housekeeping: whenever you wrap up, remember to delete the old 1acbe532... service account key on the Google Cloud Keys page so your cloud project stays locked down.)
 
 
-## Day 3 — Vector Data, Raster-to-Polygon Conversion & Flood Exposure (`03_vector_exposure.ipynb`)
+## Day 3 — Vector Data, Raster-to-Polygon Conversion & Urban Flood Exposure (`notebooks/03_vector_exposure.ipynb`)
 
-### Key Concepts Learned
-1. **Raster-to-Vector Conversion (`rasterio.features.shapes`):**
-   - Binary flood masks (`uint8`, `1 = flooded`, `0 = dry`) can be converted into `Shapely` polygons and `GeoPandas` GeoDataFrames using `shapes(mask, transform=src.transform)`, preserving exact geographic coordinates.
-2. **Projected vs. Geographic Operations (`EPSG:32632` vs. `EPSG:4326`):**
-   - Length (`roads_gdf.length` in metres), polygon area (`flood_gdf.area` in m²), and polygon centroids must be computed in an equal-area/metric CRS such as **UTM Zone 32N (`EPSG:32632`)** before converting back to `EPSG:4326` (WGS84) for GeoJSON export and web mapping.
-3. **Open-Water SAR vs. Terrain Susceptibility (HAND) in Urban Areas:**
-   - **Sentinel-1 C-band SAR (`VV < -18 dB`)** reliably detects open, specular water surfaces (`131.6 km²` across the Niger–Benue confluence), but misses shallow floodwater trapped between tightly packed buildings due to **double-bounce radar backscatter** off walls and roofs.
-   - **MERIT Flow-Path HAND (`< 5 m`)** captures low-lying drainage zones regardless of building density, bridging the urban blind spot of SAR alone.
+### 1. Core Geospatial Engineering Concepts
+* **Raster-to-Vector Polygonization (`rasterio.features.shapes`):**
+  * Converted the binary October 2022 Sentinel-1 inundation mask (`uint8`, `1 = flooded`, `0 = dry`) into `Shapely` geometries and a `GeoPandas` `GeoDataFrame` using `shapes(flood_mask, mask=(flood_mask == 1), transform=src.transform)`.
+  * Passing the raster's affine `transform` ensures every pixel boundary maps accurately into world coordinates (`EPSG:4326`) before geometric operations.
+* **Projected Metric CRS vs. Geographic CRS (`EPSG:32632` vs. `EPSG:4326`):**
+  * Geographic coordinates (`degrees` of latitude/longitude) are non-linear across space and cannot be used directly for area, length, or buffer distances.
+  * Reprojected flood polygons, OpenStreetMap road networks, and building footprints to **WGS 84 / UTM Zone 32N (`EPSG:32632`)**—the local metric projection for central Nigeria—before computing polygon areas (`m²`), road segment lengths (`m`), and spatial intersections (`gpd.clip`, `.intersects()`).
+  * Reprojected final exposure layers back to `EPSG:4326` and simplified polygon tolerances (`0.0002°`, ~22 m) for lightweight GeoJSON rendering in web maps.
+  * *Lesson Learned:* Computing `.centroid` on a geographic `GeoDataFrame` triggers a `UserWarning` because degree-based centroids distort slightly; best practice is to compute centroids in `EPSG:32632` first and then call `.to_crs("EPSG:4326")` before sampling rasters.
+* **The Urban SAR Blind Spot vs. Hydrological Terrain Modeling (HAND):**
+  * **Sentinel-1 C-band SAR (`VV < -18 dB` & `VV_flood - VV_dry < -3 dB`):** Excels at mapping open, unobstructed floodwater (`131.6 km²` across the Niger–Benue floodplain) because calm water acts as a specular reflector, bouncing radar pulses away from the satellite. However, in dense urban settlements, radar pulses bounce off building walls and roofs (**double-bounce backscatter**), masking shallow floodwater between structures.
+  * **MERIT Flow-Path HAND (`< 5.0 m`):** Measures vertical elevation above the nearest hydrologically connected drainage channel along flow paths. Because HAND is derived from terrain topology rather than radar reflectance, it captures low-lying urban floodplains regardless of building density. Combining **SAR (`observed open water`) $\cup$ HAND (`terrain susceptibility`)** solves the single-sensor urban blind spot.
 
-### Lokoja Exposure Results (BBox: `6.70°E–6.80°E, 7.74°N–7.84°N`)
-- **Vectorized Oct 2022 Open-Water Flood Extent:** `131.6 km²`
-- **Roads Intersecting Open-Water Flood:** `0.8 km` of `709.6 km` (`0.1%`)
-- **Buildings Intersecting Open-Water SAR Mask:** `206` of `35,064` (`0.6%`)
-- **Buildings in Low-Lying Terrain (`HAND < 5 m`):** `6,579` of `35,064` (`18.8%`)
-- **Combined Exposed Buildings (`SAR ∪ HAND < 5 m`):** `6,669` of `35,064` (`19.0%`)
-- **Web-Ready GeoJSON Artifacts Generated:**
-  - `data/processed/lokoja_flood_2022.geojson` (simplified Oct 2022 inundation polygons)
-  - `data/processed/lokoja_exposed_buildings.geojson` (6,669 exposed structures with elevation, HAND, and flood flags)
+### 2. Quantitative Lokoja Exposure Results (Urban BBox: `6.70°E–6.80°E, 7.74°N–7.84°N`)
+* **Total Vectorized October 2022 Open-Water Flood Area:** `131.6 km²`
+* **OpenStreetMap Drive Network Analyzed:** `709.6 km` total road length; **`0.8 km` (`0.1%`)** directly intersected the open-water SAR mask.
+* **OpenStreetMap Building Footprints Analyzed:** `35,064` total polygons:
+  * **Intersecting Open-Water SAR Mask (`flooded_2022`):** `206` buildings (`0.6%`) — concentrated along riverbanks and the Ganaja floodplain.
+  * **Located in Low-Lying Drainage Zone (`HAND < 5.0 m`):** `6,579` buildings (`18.8%`).
+  * **Combined Union (`SAR ∪ HAND < 5.0 m`):** **`6,669` exposed buildings (`19.0%`)**.
+* **Exported Vector Artifacts:**
+  * `data/processed/lokoja_flood_2022.geojson` — simplified Oct 2022 inundation polygons.
+  * `data/processed/lokoja_exposed_buildings.geojson` — `6,669` exposed buildings tagged with `elev_m`, `hand_m`, `flooded_2022`, and `high_risk_terrain`.
 
+---
 
-  
+## Day 4 — Spatial Feature Engineering, ML Iteration (v1 → v4) & `hydrovision` Package (`notebooks/04_ml_flood_susceptibility.ipynb`, `src/hydrovision/`)
+
+### 1. Problem Formulation & Spatial Leakage Prevention
+* **Objective:** Replace static heuristic thresholds (`HAND < 3.0 m`) with a calibrated supervised ML model predicting continuous **0–100% flood susceptibility** at 90 m resolution across Lokoja (`373 × 372 = 138,756` pixels).
+* **Grid Alignment:** Resampled 30 m Sentinel-1 dry/flood bands (`lokoja_s1_flood_2022.tif`) onto the exact 90 m terrain grid (`lokoja_terrain.tif`) via `rasterio.warp.reproject` (`Resampling.bilinear`).
+* **Why Random Pixel Splits Fail in Geospatial ML:** Adjacent pixels share nearly identical terrain and flood labels due to spatial autocorrelation. A random train/test split leaks nearby pixels across folds and inflates validation metrics. All models were evaluated using strict **geographic splits** (North vs. South of `7.80°N` in v1–v2; **4-fold longitudinal spatial block cross-validation** across the tile in v3–v4).
+
+### 2. Engineering Progression & Failure Mode Diagnostics (v1 → v4)
+* **Iteration v1 — Baseline `HistGradientBoostingClassifier` (North $\ge 7.80^\circ\text{N}$ Train / South $< 7.80^\circ\text{N}$ Test):**
+  * *Features:* `elevation_m`, `hand_m`, `slope_deg`, `local_relief_m`, `log_hand`, `hand_ratio`.
+  * *Metrics:* Spatial Test `ROC-AUC = 0.964`, `PR-AUC = 0.396`, `Best F1 = 0.500` at threshold `0.319` (`Precision = 0.353`, `Recall = 0.853`).
+  * *Diagnosis (Critical Failure Mode):* Permutation importance revealed `elevation_m` contributed **`+0.3420` ROC-AUC** vs. only `+0.0055` for `hand_m`. The model memorized the local sea-level altitude of the Niger river bed (~35–38 m) instead of learning transferable hydrology, meaning it would fail on higher-elevation river cities (e.g., Makurdi at ~95 m). In addition, `log_hand` had `+0.0000` importance because decision trees are invariant to monotonic transformations, and the base-rate drop from North (`18.6%` flooded confluence) to South (`4.1%` flooded gorge) caused probability over-prediction.
+* **Iteration v2 — Scale-Invariant Hydrology (Dropped Raw `elevation_m`, N $\rightarrow$ S Split):**
+  * *Changes:* Removed `elevation_m` and `log_hand`; engineered `dist_to_channel_m` (Euclidean distance to `HAND <= 0.5 m`), `hand_slope`, and multi-scale relief (`relief_3`, `relief_9`, `relief_21`); applied morphological opening/closing (`2×2` kernel) to denoise single-pixel SAR speckle; added physical monotonic constraints (`monotonic_cst = [-1, -1, -1, ...]`).
+  * *Metrics:* Spatial Test `ROC-AUC = 0.893`, `PR-AUC = 0.206`, `Best F1 = 0.288` at threshold `0.388` (`Precision = 0.191`, `Recall = 0.592`).
+  * *Diagnosis:* Feature ranking became physically sound (`hand_m: +0.1303`, `hand_slope: +0.0674`, `relief_9: +0.0482` PR-AUC), proving the model was genuinely using terrain drainage. However, longitudinal river slope (the river bed drops ~6 m from North to South) and the 4.5× confluence-to-gorge class imbalance degraded N $\rightarrow$ S test precision.
+* **Iteration v3 — Valley-Relative Elevation + 4-Fold Longitudinal Spatial Block CV:**
+  * *Changes:* Engineered `height_above_valley` (`dem - minimum_filter(dem, 27)`, measuring height above the local ~2.4 km valley floor to capture longitudinal river gradient without absolute altitude), `valley_hand_min` (`minimum_filter(hand, 17)`), and `vv_dry_smooth` (Gaussian-smoothed dry-season backscatter to distinguish permanent channel/sandbars from urban concrete/vegetation). Switched to 4-fold West-to-East spatial block CV so every fold spans both the confluence and downstream valley.
+  * *Metrics:* Out-of-Fold `ROC-AUC = 0.931`, `PR-AUC = 0.634`, `Best F1 = 0.583` at threshold `0.329` (`Precision = 0.539`, `Recall = 0.636`) — more than tripling PR-AUC and doubling F1 over v2.
+* **Iteration v4 — Confidence-Weighted, Isotonic-Calibrated Ensemble + Neighborhood Connectivity (Production Model):**
+  * *Changes:*
+    1. **Confidence Sample Weights:** Assigned weight `1.5` to unambiguous flooded cores (`VV_flood < -19.5 dB` & `VV_drop < -4.5 dB`) and clear dry highlands (`VV_flood > -15.0 dB` & `HAND > 4.0 m`), while down-weighting noisy riverbank/sandbar boundary pixels to `0.4`.
+    2. **Hydrological Neighborhood Connectivity:** Added `frac_low_hand_5` (~450 m window) and `frac_low_hand_15` (~1.35 km window) measuring the local fraction of pixels with `HAND < 3.0 m`.
+    3. **Calibrated Diverse Ensemble:** Blended isotonic-calibrated `HistGradientBoostingClassifier` (`weight = 0.65`, with physical monotonic constraints `MONO_V4 = [-1, -1, -1, -1, 0, -1, 0, 0, 0, 0]`) and `ExtraTreesClassifier` (`weight = 0.35`).
+  * *Metrics (4-Fold Spatial CV):*
+    * **Out-of-Fold ROC-AUC:** `0.949`
+    * **Out-of-Fold PR-AUC:** `0.649`
+    * **Brier Score:** `0.0616` (well-calibrated probabilities)
+    * **Best F1 Score:** **`0.637` at threshold `0.474`** (`Precision = 0.536`, `Recall = 0.785`) — calibration moved the optimal decision threshold naturally near `0.50`.
+
+### 3. Production Package Architecture & Point-Verification Smoke Test
+* **Modular Python Package (`src/hydrovision/`):**
+  * `src/hydrovision/features.py`: Implements `align_band_to_grid()` and `build_v4_features()` producing the 10-channel scale-invariant feature tensor (`FEATURES_V4`).
+  * `src/hydrovision/model.py` & `src/hydrovision/__init__.py`: Implements `load_model_artifact()`, `predict_probability_grid()`, `run_raster_inference()`, and `score_point()`.
+  * **Artifacts Generated:** `models/lokoja_hgb_flood.joblib` (v4 ensemble + CV metadata) and `data/processed/lokoja_flood_prob.tif` (continuous `float32` flood susceptibility GeoTIFF).
+* **End-to-End Point Verification (`score_point` across Lokoja):**
+  * **Niger–Benue Confluence / Ganaja Floodplain (`6.76°E, 7.78°N`):** `elev = 35.0 m`, `HAND = 0.0 m`, `prob = 0.832` $\rightarrow$ **`HIGH`**
+  * **Lokoja Town Center (`6.74°E, 7.80°N`):** `elev = 68.0 m`, `HAND = 5.7 m`, `prob = 0.002` $\rightarrow$ **`MODERATE`** (elevated terrain buffer, low model probability)
+  * **Mount Patti Ridge (`6.72°E, 7.82°N`):** `elev = 399.0 m`, `HAND = 239.0 m`, `prob = 0.000` $\rightarrow$ **`LOW`**
