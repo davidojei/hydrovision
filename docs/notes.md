@@ -87,3 +87,47 @@ What are the three things a GeoTIFF holds, besides the numbers themselves?Coordi
   * **Niger–Benue Confluence / Ganaja Floodplain (`6.76°E, 7.78°N`):** `elev = 35.0 m`, `HAND = 0.0 m`, `prob = 0.832` $\rightarrow$ **`HIGH`**
   * **Lokoja Town Center (`6.74°E, 7.80°N`):** `elev = 68.0 m`, `HAND = 5.7 m`, `prob = 0.002` $\rightarrow$ **`MODERATE`** (elevated terrain buffer, low model probability)
   * **Mount Patti Ridge (`6.72°E, 7.82°N`):** `elev = 399.0 m`, `HAND = 239.0 m`, `prob = 0.000` $\rightarrow$ **`LOW`**
+
+
+
+  ## Day 5 — Zero-Shot Cross-City Transfer (Lokoja $\rightarrow$ Makurdi) & 7-Year Flood Recurrence (2018–2024) (`notebooks/05_transfer_and_recurrence.ipynb`, `Untitled3.ipynb`)
+
+### 1. Why Zero-Shot Cross-City Generalization Is the Ultimate Test of Scale-Invariant ML
+* **The Altitude Trap in Geospatial ML:**
+  * A model trained in a single river basin can achieve high in-basin validation scores while secretly memorizing local sea-level elevation (`elevation_m`) or regional datum offsets.
+  * In **Lokoja** (Niger–Benue confluence), the active river channel and low-lying floodplain sit around **`~35.0 m`** above sea level. A naive threshold or altitude-dependent model (`v1`) learns that low elevation equals flood risk.
+  * In **Makurdi** (~160 km upstream along the Benue River), the median flooded riverbed elevation is **`70.0 m`**—roughly double Lokoja's riverbed altitude. Any model or rule tied to Lokoja's ~35–38 m sea-level band breaks completely upon deployment to a higher-elevation basin.
+* **How HydroVision `v4` Solves Transfer Without Retraining:**
+  * `src/hydrovision/features.py` computes **10 scale-invariant terrain and radar context features** (`FEATURES_V4`): `hand_m`, `height_above_valley`, `dist_to_channel_m`, `valley_hand_min_17`, `hand_slope`, `slope_deg`, `relief_9`, `vv_dry_smooth`, `frac_low_hand_5`, and `frac_low_hand_15`.
+  * Physical monotonicity constraints (`MONO_V4 = [-1, -1, -1, -1, 0, -1, 0, 0, 0, 0]`) enforce that higher `HAND`, greater height above the local valley floor (`minimum_filter(dem, 27)`), greater distance from drainage channels (`distance_transform_edt(hand > 0.5)`), higher minimum `HAND` in the local valley window (`minimum_filter(hand, 17)`), and steeper terrain slopes reduce flood susceptibility.
+  * Because raw `dem` is **never** passed as a feature—and local relief/valley-floor differentials subtract out regional elevation offsets—the Lokoja-trained `v4` ensemble (`HistGradientBoostingClassifier` + `ExtraTreesClassifier`, `0.65 / 0.35` blend, isotonic probability calibration) can run **zero-shot** on Makurdi.
+
+### 2. Google Earth Engine Acquisition & Operational Lessons Learned
+* **Service Account Authentication & Session Persistence in Colab:**
+  * Google Colab runtimes are ephemeral: kernel restarts wipe `/content/` files (including uploaded service account JSON keys and exported `.tif` rasters).
+  * Initializing Earth Engine reliably in Colab requires `ee.ServiceAccountCredentials("hydrovision-ee@master-streamer-516812-f0.iam.gserviceaccount.com", key_path)` paired with `ee.Initialize(credentials, project="master-streamer-516812-f0")` after ensuring the key JSON (`master-streamer-516812-f0-1acbe532acdc.json`) is present in `/content/` (or mounted from Google Drive).
+* **Homogeneous Collection Band Names & Pixel Download Limits:**
+  * When stacking yearly Sentinel-1 inundation masks (`2018` through `2024`) into an `ee.ImageCollection` to compute a multi-year mean recurrence frequency, giving each yearly image a distinct band name (`flood_2018`, `flood_2019`, ...) triggers a `400 INVALID_ARGUMENT` error because image collection reducers require homogeneous band schemas across images. Standardizing every annual mask to `.rename("flood")`, applying `.unmask(0)` so sparse acquisition edges do not poison multi-year averages with `NaN`, and exporting at `scale=150` (~150 m) avoided direct `getPixels` timeouts/size limits over the full `[6.60, 7.65, 6.90, 7.95]` Lokoja bounding box.
+* **Raster Grid Alignment Before Pixelwise Comparison:**
+  * `lokoja_flood_prob.tif` has shape `(373, 372)` (~90 m grid matching `lokoja_terrain.tif`), whereas `lokoja_flood_freq_2018_2024.tif` exported at `150 m` has shape `(223, 223)`.
+  * Comparing two rasters with different dimensions or affine transforms raises a `ValueError` or misaligns pixels spatially. Using `align_band_to_grid()` (`rasterio.warp.reproject`) resamples `lokoja_flood_freq_2018_2024.tif` onto `lokoja_flood_prob.tif`'s exact `(373, 372)` grid, transform, and CRS prior to masking and cross-tabulation.
+
+### 3. Quantitative Results: Makurdi Zero-Shot Transfer & Lokoja 7-Year Recurrence
+* **Zero-Shot Cross-City Generalization (`Lokoja v4 Model` $\rightarrow$ `Makurdi`, ROI `[8.45, 7.65, 8.65, 7.82]`):**
+  * **Makurdi Median Flooded Riverbed Elevation:** **`70.0 m`** (vs. `~35.0 m` in Lokoja).
+  * **Naive Raw-Elevation Rule (`elevation <= 38.0 m`) Recall on Makurdi:** **`0.0%`** (completely misses Makurdi's river and floodplains).
+  * **HydroVision `v4` Zero-Shot Makurdi ROC-AUC:** **`0.932`**
+  * **HydroVision `v4` Zero-Shot Makurdi PR-AUC:** **`0.553`**
+  * **Spatial Pattern:** The predicted susceptibility map captures the main Benue River channel as well as adjacent low-lying oxbow and floodplain lobes without any Makurdi training labels.
+* **Lokoja Multi-Year Flood Recurrence (`2018–2024`, 7 Peak Wet Seasons: Sep 15–Oct 31 vs. Dry Baseline: Jan 1–Mar 31):**
+  * **Chronic Floodplain (`>= 50%` of years, i.e., flooded in $\ge 4$ of 7 years):** Mean `v4` flood probability = **`0.715`**.
+  * **Occasional Flood Zone (`1–49%` of years):** Mean `v4` flood probability = **`0.477`** — aligning closely with `v4`'s optimal F1 operating threshold (`0.474`), capturing intermittent/fringe floodplains and extreme-event margins (such as October 2022).
+  * **Never Observed Flooded (`0%` of years in 2018–2024 SAR):** Mean `v4` flood probability = **`0.046`** — suppressing false alarms across elevated terrain and dry inland areas.
+
+### 4. Engineering & Portfolio Takeaways
+* **Why `v1` $\rightarrow$ `v4` Matters in Production:** Anyone can get a high ROC-AUC inside a single city by leaking `elevation_m`. Proving **`0.932` zero-shot ROC-AUC** on a second river city (`Makurdi`) at double the elevation—while separating **chronic (`0.715`)**, **occasional (`0.477`)**, and **never-flooded (`0.046`)** zones across **7 years (`2018–2024`)**—demonstrates genuine hydrological feature engineering rather than memorization.
+* **New & Updated Artifacts:**
+  * `data/processed/makurdi_terrain.tif` & `data/processed/makurdi_s1_flood_2022.tif` (Makurdi zero-shot benchmark inputs)
+  * `data/processed/makurdi_flood_prob.tif` (Zero-shot `v4` susceptibility prediction for Makurdi)
+  * `data/processed/lokoja_flood_freq_2018_2024.tif` (7-year Sentinel-1 annual flood recurrence raster)
+  * `notebooks/05_transfer_and_recurrence.ipynb` (Cross-city transfer evaluation & multi-year recurrence notebook)

@@ -28,3 +28,8 @@ web/.env.local
 Thumbs.db
 .vscode/
 .idea/
+
+# OSMnx & notebook caches
+cache/
+**/cache/
+
