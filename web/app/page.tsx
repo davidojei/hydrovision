@@ -545,9 +545,10 @@ export default function HydroVisionDashboard() {
               </div>
 
               {/* CARD 3 (DARK HONEYCOMB): PAST FLOOD CALIBRATION CHART */}
+              {/* CARD 3 (DARK HONEYCOMB): ANIMATED HISTORICAL VALIDATION CHART */}
               <div className="honeycomb-dark flex flex-1 flex-col justify-between rounded-[22px] border border-white/10 p-6">
                 <div className="flex items-start justify-between">
-                  <div>
+                  <div key={`header-${activeCity}`} className="animate-float-in">
                     <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
                       HISTORICAL VALIDATION (2018–2024)
                     </div>
@@ -567,29 +568,60 @@ export default function HydroVisionDashboard() {
                   </div>
                 </div>
 
-                <div className="mt-6 grid grid-cols-3 items-end gap-4 pt-2">
-                  <div>
-                    <div className="mb-2 text-right">
-                      <div className="text-lg font-medium text-zinc-300">4.6%</div>
+                {/* STAGGERED RISING BARS + INTERACTIVE HOVER LIFT */}
+                <div
+                  key={`bars-${activeCity}`}
+                  className="mt-6 grid grid-cols-3 items-end gap-4 pt-2"
+                >
+                  {/* Bar 1: Dry High Ground */}
+                  <div className="group cursor-default transition-transform duration-300 hover:-translate-y-1">
+                    <div
+                      style={{ animationDelay: "80ms" }}
+                      className="animate-float-in mb-2 text-right"
+                    >
+                      <div className="text-lg font-medium text-zinc-300 transition-colors group-hover:text-white">
+                        4.6%
+                      </div>
                       <div className="text-[10px] text-zinc-500">Dry High Ground</div>
                     </div>
-                    <div className="h-10 rounded-t-lg border-t-2 border-zinc-500 bg-gradient-to-b from-zinc-500/25 to-transparent" />
+                    <div
+                      style={{ animationDelay: "60ms" }}
+                      className="animate-bar-rise h-10 rounded-t-lg border-t-2 border-zinc-500 bg-gradient-to-b from-zinc-500/25 to-transparent transition-all duration-300 group-hover:border-zinc-300 group-hover:from-zinc-400/40"
+                    />
                   </div>
 
-                  <div>
-                    <div className="mb-2 text-right">
-                      <div className="text-lg font-medium text-zinc-200">47.7%</div>
+                  {/* Bar 2: Floods Sometimes */}
+                  <div className="group cursor-default transition-transform duration-300 hover:-translate-y-1">
+                    <div
+                      style={{ animationDelay: "200ms" }}
+                      className="animate-float-in mb-2 text-right"
+                    >
+                      <div className="text-lg font-medium text-zinc-200 transition-colors group-hover:text-white">
+                        47.7%
+                      </div>
                       <div className="text-[10px] text-zinc-400">Floods Sometimes</div>
                     </div>
-                    <div className="h-20 rounded-t-lg border-t-2 border-zinc-300 bg-gradient-to-b from-zinc-400/25 to-transparent" />
+                    <div
+                      style={{ animationDelay: "180ms" }}
+                      className="animate-bar-rise h-20 rounded-t-lg border-t-2 border-zinc-300 bg-gradient-to-b from-zinc-400/25 to-transparent transition-all duration-300 group-hover:border-white group-hover:from-zinc-300/45"
+                    />
                   </div>
 
-                  <div>
-                    <div className="mb-2 text-right">
-                      <div className="text-xl font-semibold text-[#2ad882]">71.5%</div>
+                  {/* Bar 3: Floods Almost Every Year */}
+                  <div className="group cursor-default transition-transform duration-300 hover:-translate-y-1.5">
+                    <div
+                      style={{ animationDelay: "320ms" }}
+                      className="animate-float-in mb-2 text-right"
+                    >
+                      <div className="text-xl font-semibold text-[#2ad882] transition-all group-hover:drop-shadow-[0_0_8px_rgba(42,216,130,0.6)]">
+                        71.5%
+                      </div>
                       <div className="text-[10px] text-[#2ad882]/80">Floods Almost Every Yr</div>
                     </div>
-                    <div className="h-28 rounded-t-lg border-t-2 border-[#2ad882] bg-gradient-to-b from-[#2ad882]/35 to-transparent" />
+                    <div
+                      style={{ animationDelay: "300ms" }}
+                      className="animate-bar-rise h-28 rounded-t-lg border-t-2 border-[#2ad882] bg-gradient-to-b from-[#2ad882]/35 to-transparent transition-all duration-300 group-hover:from-[#2ad882]/55 group-hover:shadow-[0_-6px_20px_rgba(42,216,130,0.25)]"
+                    />
                   </div>
                 </div>
 
