@@ -1,0 +1,9 @@
+﻿.git
+.gitignore
+web/
+notebooks/
+tests/
+*.json
+__pycache__/
+*.pyc
+.env*
