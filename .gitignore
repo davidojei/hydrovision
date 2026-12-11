@@ -1,35 +1,36 @@
-# Python
-__pycache__/
-*.py[cod]
+.git
+.gitignore
+web/
+notebooks/
+tests/
+docs/
+outputs/
 .venv/
-venv/
-*.egg-info/
-.pytest_cache/
 .ipynb_checkpoints/
+.pytest_cache/
+__pycache__/
+*.pyc
+*.ipynb
+.env*
+data/raw/
+data/processed/*_s1_flood_2022.tif
+data/processed/synthetic_dem.tif
+# Files the API needs (everything else in data/ and models/ stays ignored)
+!data/processed/lokoja_terrain.tif
+!data/processed/lokoja_flood_prob.tif
+!data/processed/lokoja_flood_freq_2018_2024.tif
+!data/processed/makurdi_terrain.tif
+!data/processed/makurdi_flood_prob.tif
+!data/processed/lokoja_exposed_buildings.geojson
+!data/processed/lokoja_flood_2022.geojson
+!models/lokoja_hgb_flood.joblib
 
-# Secrets
-.env
-*.json.key
+# Backup of the flood extents (see the Gemini section below)
+!data/processed/lokoja_s1_flood_2022.tif
+!data/processed/makurdi_s1_flood_2022.tif
 
-# Data and model files are too big for git
-data/raw/*
-data/processed/*
-models/*
-outputs/maps/*
-!**/.gitkeep
-
-# Web
-web/node_modules/
-web/.next/
-web/.env.local
-
-# OS / editor
-.DS_Store
-Thumbs.db
-.vscode/
-.idea/
-
-# OSMnx & notebook caches
-cache/
-**/cache/
-
+# Not for git
+notebooks/cache/
+.ipynb_checkpoints/
+.pytest_cache/
+.venv-api/
