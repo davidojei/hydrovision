@@ -124,17 +124,18 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-allowed_origins = os.getenv(
-    "ALLOWED_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000"
-).split(",")
+allowed_origins = [
+    o.strip()
+    for o in os.getenv("ALLOWED_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000").split(",")
+    if o.strip()
+]
 
 app.add_middleware(GZipMiddleware, minimum_size=1000)
 app.add_middleware(
     CORSMiddleware,
-    allow_origin_regex=r"http://(localhost|127\.0\.0\.1):\d+",
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=allowed_origins,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
 )
 
 
@@ -155,6 +156,7 @@ class ScoreResponse(BaseModel):
     recurrence_7yr_pct: float | None = None
     model_version: str
     zero_shot_transfer: bool
+    on_river_channel: bool = False
 
 
 @app.get("/")
@@ -221,6 +223,11 @@ def score_coordinate(req: ScoreRequest) -> ScoreResponse:
         if np.isfinite(freq_val):
             recurrence_pct = round(freq_val * 100.0, 1)
 
+    hand_m = res["hand_m"]                                   # <- new
+    on_channel = (hand_m is not None and hand_m <= 0.1) or (  # <- new
+        recurrence_pct is not None and recurrence_pct >= 95.0  # <- new
+    )       
+
     return ScoreResponse(
         city=req.city,
         lon=res["lon"],
@@ -232,6 +239,7 @@ def score_coordinate(req: ScoreRequest) -> ScoreResponse:
         recurrence_7yr_pct=recurrence_pct,
         model_version=artifact.get("model_version", "v4"),
         zero_shot_transfer=city_cfg["zero_shot"],
+        on_river_channel=on_channel
     )
 
 

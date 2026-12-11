@@ -40,6 +40,7 @@ export interface ScoreResponse {
   recurrence_7yr_pct: number | null;
   model_version: string;
   zero_shot_transfer: boolean;
+  on_river_channel: boolean;  
 }
 
 export async function fetchHealth(): Promise<HealthResponse> {
