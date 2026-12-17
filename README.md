@@ -2,7 +2,8 @@
 
 Click a spot in **Lokoja** or **Makurdi**, Nigeria, and see its modelled flood probability. The model learns from terrain and a Sentinel-1 radar map of the October 2022 floods, and the app shows how often each place flooded between 2018 and 2024.
 
-**Live demo:** https://hydrovision-pi.vercel.app/ &nbsp;|&nbsp; The first visit can take up to a minute while the free-tier server wakes up.
+**Live demo:** https://hydrovision-pi.vercel.app/ &nbsp;|&nbsp; 
+The first visit can take up to a minute while the free-tier server wakes up.
 
 <!-- TODO: add two screenshots (desktop and phone) to docs/screenshots/ and link them here -->
 <!-- ![HydroVision on desktop](docs/screenshots/desktop.png) -->
