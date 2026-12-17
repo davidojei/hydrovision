@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from functools import lru_cache
 import io
 import json
 import os
@@ -17,6 +18,7 @@ import numpy as np
 from PIL import Image
 from pydantic import BaseModel, Field
 import rasterio
+from rasterio.enums import Resampling
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -28,7 +30,36 @@ from hydrovision import align_band_to_grid, load_model_artifact, score_point
 DATA_DIR = ROOT / "data" / "processed"
 MODELS_DIR = ROOT / "models"
 
+# The recurrence raster counts flooded years out of 2018-2024.
+YEARS_TOTAL = 7
+
 STATE: dict = {}
+
+
+def recurrence_groups(prob: np.ndarray, freq: np.ndarray) -> dict:
+    """Mean model probability by how many of the 7 years a cell flooded.
+
+    Cells flooded in all 7 years are permanent water and are left out.
+    """
+    ok = (prob >= 0) & np.isfinite(freq)
+    years = np.rint(freq[ok] * YEARS_TOTAL).astype(int)
+    p = prob[ok]
+    spec = [
+        ("Never flooded", years == 0),
+        ("Flooded 1 to 3 of 7 years", (years >= 1) & (years <= 3)),
+        ("Flooded 4 to 6 of 7 years", (years >= 4) & (years <= 6)),
+    ]
+    groups = []
+    for label, mask in spec:
+        n = int(mask.sum())
+        groups.append(
+            {
+                "label": label,
+                "mean_prob": round(float(p[mask].mean()), 3) if n else None,
+                "cells": n,
+            }
+        )
+    return {"years_total": YEARS_TOTAL, "groups": groups}
 
 
 @asynccontextmanager
@@ -46,6 +77,7 @@ async def lifespan(app: FastAPI):
         json.loads(fld_path.read_text(encoding="utf-8")) if fld_path.exists() else None
     )
 
+    buildings = (STATE["buildings_geojson"] or {}).get("features", [])
     city_metadata = {
         "lokoja": {
             "name": "Lokoja (Niger–Benue Confluence)",
@@ -53,9 +85,11 @@ async def lifespan(app: FastAPI):
             "pr_auc": round(float(artifact["cv_pr_auc"]), 3),
             "median_riverbed_m": 35.0,
             "flooded_2022_km2": 131.6,
-            "exposed_buildings_total": len(STATE["buildings_geojson"]["features"])
-            if STATE["buildings_geojson"]
-            else 0,
+            "exposed_buildings_total": len(buildings),
+            "buildings_hit_2022": sum(
+                1 for f in buildings if f.get("properties", {}).get("flooded_2022")
+            ),
+            "recurrence_check": None,
         },
         "makurdi": {
             "name": "Makurdi (Benue River — Zero-Shot Transfer)",
@@ -64,6 +98,8 @@ async def lifespan(app: FastAPI):
             "median_riverbed_m": 70.0,
             "flooded_2022_km2": None,
             "exposed_buildings_total": None,
+            "buildings_hit_2022": None,
+            "recurrence_check": None,
         },
     }
 
@@ -88,6 +124,7 @@ async def lifespan(app: FastAPI):
             freq_path = DATA_DIR / "lokoja_flood_freq_2018_2024.tif"
             if city == "lokoja" and freq_path.exists():
                 with rasterio.open(freq_path) as src_f:
+                    # Nearest neighbour: the raster is a count of years and must not be blurred.
                     freq_aligned = align_band_to_grid(
                         rasterio.band(src_f, 1),
                         src_f.transform,
@@ -95,7 +132,9 @@ async def lifespan(app: FastAPI):
                         prob.shape,
                         t_transform,
                         t_crs,
+                        resampling=Resampling.nearest,
                     )
+                city_metadata[city]["recurrence_check"] = recurrence_groups(prob, freq_aligned)
 
             west, south = round(bounds.left, 5), round(bounds.bottom, 5)
             east, north = round(bounds.right, 5), round(bounds.top, 5)
@@ -114,6 +153,7 @@ async def lifespan(app: FastAPI):
             }
     STATE["cities"] = cities
     yield
+    _overlay_png.cache_clear()
     STATE.clear()
 
 
@@ -157,6 +197,8 @@ class ScoreResponse(BaseModel):
     model_version: str
     zero_shot_transfer: bool
     on_river_channel: bool = False
+    years_flooded: int | None = None
+    years_total: int | None = None
 
 
 @app.get("/")
@@ -216,17 +258,17 @@ def score_coordinate(req: ScoreRequest) -> ScoreResponse:
         raise HTTPException(status_code=400, detail=res["error"])
 
     recurrence_pct = None
+    years_flooded = None
     if city_cfg["freq_7yr"] is not None:
         with rasterio.open(city_cfg["terrain_path"]) as src_t:
             r, c = src_t.index(req.lon, req.lat)
         freq_val = float(city_cfg["freq_7yr"][r, c])
         if np.isfinite(freq_val):
-            recurrence_pct = round(freq_val * 100.0, 1)
+            years_flooded = int(round(freq_val * YEARS_TOTAL))
+            recurrence_pct = round(years_flooded / YEARS_TOTAL * 100.0, 1)
 
-    hand_m = res["hand_m"]                                   # <- new
-    on_channel = (hand_m is not None and hand_m <= 0.1) or (  # <- new
-        recurrence_pct is not None and recurrence_pct >= 95.0  # <- new
-    )       
+    hand_m = res["hand_m"]
+    on_channel = (hand_m is not None and hand_m <= 0.1) or years_flooded == YEARS_TOTAL
 
     return ScoreResponse(
         city=req.city,
@@ -239,17 +281,25 @@ def score_coordinate(req: ScoreRequest) -> ScoreResponse:
         recurrence_7yr_pct=recurrence_pct,
         model_version=artifact.get("model_version", "v4"),
         zero_shot_transfer=city_cfg["zero_shot"],
-        on_river_channel=on_channel
+        on_river_channel=on_channel,
+        years_flooded=years_flooded,
+        years_total=YEARS_TOTAL if years_flooded is not None else None,
     )
 
 
-@app.get("/api/v1/layers/{city}/overlay.png")
-def raster_overlay_png(
-    city: Literal["lokoja", "makurdi"],
-    layer: Literal["flood_prob", "freq_7yr", "hand"] = "flood_prob",
-    min_prob: float = Query(0.15, ge=0.0, le=1.0),
-) -> Response:
-    """Render a transparent PNG heatmap overlay for Next.js map components."""
+def _channel_mask(city_cfg: dict) -> np.ndarray:
+    """River-channel cells: at river level, or flooded in all 7 years. Same rule as /score."""
+    hand = city_cfg["hand"]
+    mask = np.isfinite(hand) & (np.round(hand, 1) <= 0.1)
+    freq = city_cfg["freq_7yr"]
+    if freq is not None:
+        mask |= np.isfinite(freq) & (np.rint(freq * YEARS_TOTAL) == YEARS_TOTAL)
+    return mask
+
+
+@lru_cache(maxsize=128)
+def _overlay_png(city: str, layer: str, min_prob: float) -> bytes:
+    """Render (and cache) a transparent PNG heatmap. Only a handful of combinations exist."""
     city_cfg = STATE["cities"].get(city)
     if not city_cfg:
         raise HTTPException(status_code=404, detail=f"City '{city}' not loaded.")
@@ -260,6 +310,8 @@ def raster_overlay_png(
         norm = np.clip(arr, 0.0, 1.0)
         rgba = (cm.RdYlBu_r(norm) * 255).astype(np.uint8)
         rgba[..., 3] = np.where(valid, 195, 0)
+        # Permanent water is not scored, so do not paint it with risk colours.
+        rgba[_channel_mask(city_cfg)] = (96, 165, 250, 170)
     elif layer == "freq_7yr":
         if city_cfg["freq_7yr"] is None:
             raise HTTPException(status_code=400, detail="7-year frequency only available for Lokoja.")
@@ -277,8 +329,19 @@ def raster_overlay_png(
     img = Image.fromarray(rgba, mode="RGBA")
     buf = io.BytesIO()
     img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+@app.get("/api/v1/layers/{city}/overlay.png")
+def raster_overlay_png(
+    city: Literal["lokoja", "makurdi"],
+    layer: Literal["flood_prob", "freq_7yr", "hand"] = "flood_prob",
+    min_prob: float = Query(0.15, ge=0.0, le=1.0),
+) -> Response:
+    """Transparent PNG heatmap overlay for the web map."""
+    content = _overlay_png(city, layer, round(min_prob, 2))
     return Response(
-        content=buf.getvalue(),
+        content=content,
         media_type="image/png",
         headers={"Cache-Control": "public, max-age=3600"},
     )
@@ -290,7 +353,7 @@ def exposed_buildings_geojson(
     max_hand_m: float = Query(5.0, ge=0.0, le=50.0),
     limit: int = Query(3000, ge=1, le=7000),
 ) -> dict:
-    """Serve filtered exposed building footprints as GeoJSON for Next.js."""
+    """Serve filtered exposed building footprints as GeoJSON for the web map."""
     data = STATE.get("buildings_geojson")
     if data is None:
         raise HTTPException(status_code=404, detail="lokoja_exposed_buildings.geojson not found.")

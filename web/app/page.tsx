@@ -1,20 +1,10 @@
-﻿"use client";
+"use client";
 
 import dynamic from "next/dynamic";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Building2, Droplets, RefreshCw, ShieldCheck, SlidersHorizontal } from "lucide-react";
 import {
-  Activity,
-  Building2,
-  Compass,
-  Crosshair,
-  Droplets,
-  Globe2,
-  Layers,
-  MapPin,
-  ShieldCheck,
-  SlidersHorizontal,
-} from "lucide-react";
-import {
+  API_CONFIGURED,
   CityConfig,
   CityKey,
   HealthResponse,
@@ -25,623 +15,606 @@ import {
   fetchHealth,
   scorePoint,
 } from "@/lib/api";
+import { PIN_COLORS, PIN_LABELS, pinKindOf } from "@/lib/risk";
+import SpotReport, { formatProbability } from "@/components/SpotReport";
 
 const FloodMap = dynamic(() => import("@/components/FloodMap"), {
   ssr: false,
   loading: () => (
-    <div className="flex h-full w-full items-center justify-center rounded-2xl border border-white/10 bg-[#141518] text-xs text-zinc-400">
-      Loading Interactive Flood Map...
+    <div className="flex h-full w-full items-center justify-center rounded-2xl border border-white/10 bg-[#141518] text-sm text-zinc-400">
+      Loading map…
     </div>
   ),
 });
 
-const PRESET_POINTS: Record<CityKey, { label: string; lon: number; lat: number }[]> = {
+// Points chosen from the data: each one is a real floodplain, river-channel or high-ground cell.
+const PRESETS: Record<CityKey, { label: string; lon: number; lat: number }[]> = {
   lokoja: [
-    { label: "Ganaja Floodplain", lon: 6.76, lat: 7.78 },
-    { label: "River Confluence", lon: 6.775, lat: 7.805 },
-    { label: "Mount Patti Hill", lon: 6.72, lat: 7.82 },
+    { label: "Floodplain", lon: 6.7875, lat: 7.9318 },
+    { label: "Main river channel", lon: 6.7794, lat: 7.8081 },
+    { label: "Mount Patti (hill)", lon: 6.72, lat: 7.82 },
   ],
   makurdi: [
-    { label: "Benue South Bank", lon: 8.54, lat: 7.735 },
-    { label: "Wadata Lowland", lon: 8.51, lat: 7.742 },
-    { label: "High-Level Upland", lon: 8.53, lat: 7.705 },
+    { label: "Floodplain", lon: 8.4829, lat: 7.7644 },
+    { label: "Main river channel", lon: 8.5751, lat: 7.7393 },
+    { label: "High ground", lon: 8.6414, lat: 7.6755 },
   ],
 };
 
+const LAYERS: { key: OverlayLayer; label: string }[] = [
+  { key: "flood_prob", label: "Flood risk" },
+  { key: "freq_7yr", label: "Past floods" },
+  { key: "hand", label: "Height above river" },
+];
+
+const LEGENDS: Record<OverlayLayer, { gradient: string; left: string; right: string; note?: string }> = {
+  flood_prob: {
+    gradient: "linear-gradient(to right,#313695,#74add1,#ffffbf,#f46d43,#a50026)",
+    left: "Low probability",
+    right: "High probability",
+    note: "Blue-grey cells are the river channel (permanent water). They are not scored.",
+  },
+  freq_7yr: {
+    gradient: "linear-gradient(to right,#ffffd9,#c7e9b4,#41b6c4,#225ea8,#081d58)",
+    left: "1 year",
+    right: "7 of 7 years",
+    note: "Years flooded, 2018 to 2024 (about 150 m cells).",
+  },
+  hand: {
+    gradient: "linear-gradient(to right,#fde725,#35b779,#31688e,#440154)",
+    left: "River level",
+    right: "15 m above",
+  },
+};
+
+const MODERATE_CUTOFF = 0.25; // must match the MODERATE cut-off in src/hydrovision/model.py
+
+type BootState =
+  | { status: "loading" }
+  | { status: "waking"; attempt: number }
+  | { status: "ready" }
+  | { status: "error"; message: string };
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function friendlyScoreError(message: string): string {
+  if (/outside/i.test(message)) {
+    return "That spot is outside the mapped area. Tap inside the coloured region.";
+  }
+  return message;
+}
+
 export default function HydroVisionDashboard() {
+  const [boot, setBoot] = useState<BootState>({ status: "loading" });
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [cities, setCities] = useState<Record<CityKey, CityConfig> | null>(null);
   const [activeCity, setActiveCity] = useState<CityKey>("lokoja");
   const [activeLayer, setActiveLayer] = useState<OverlayLayer>("flood_prob");
-  const [minProb, setMinProb] = useState<number>(0.15);
-  const [showBuildings, setShowBuildings] = useState<boolean>(false);
+
+  const [minProbDraft, setMinProbDraft] = useState(0.15);
+  const [minProb, setMinProb] = useState(0.15);
+
+  const [showBuildings, setShowBuildings] = useState(false);
   const [buildingsData, setBuildingsData] = useState<GeoJSON.FeatureCollection | null>(null);
+  const [buildingsLoading, setBuildingsLoading] = useState(false);
+  const [buildingsError, setBuildingsError] = useState(false);
 
   const [score, setScore] = useState<ScoreResponse | null>(null);
   const [scoreError, setScoreError] = useState<string | null>(null);
-  const [loadingScore, setLoadingScore] = useState<boolean>(false);
+  const [loadingScore, setLoadingScore] = useState(false);
+
+  const requestId = useRef(0);
+
+  // Debounce the slider so dragging does not request a new map image for every step.
+  useEffect(() => {
+    const t = setTimeout(() => setMinProb(minProbDraft), 250);
+    return () => clearTimeout(t);
+  }, [minProbDraft]);
 
   const handleScore = useCallback(async (city: CityKey, lon: number, lat: number) => {
+    const id = ++requestId.current;
     setLoadingScore(true);
     setScoreError(null);
     try {
       const res = await scorePoint(city, lon, lat);
-      setScore(res);
+      if (id === requestId.current) setScore(res);
     } catch (err) {
-      setScoreError(err instanceof Error ? err.message : "Clicked outside mapped city area");
+      if (id === requestId.current) {
+        setScoreError(friendlyScoreError(err instanceof Error ? err.message : "Scoring failed."));
+      }
     } finally {
-      setLoadingScore(false);
+      if (id === requestId.current) setLoadingScore(false);
     }
   }, []);
 
-  useEffect(() => {
-    async function init() {
+  // Connect to the API. A sleeping free-tier server can take a minute, so retry with a clear message.
+  const connect = useCallback(async (): Promise<boolean> => {
+    setBoot({ status: "loading" });
+    if (!API_CONFIGURED) {
+      setBoot({ status: "error", message: "The API address is not configured (NEXT_PUBLIC_API_URL)." });
+      return false;
+    }
+    for (let attempt = 1; attempt <= 8; attempt++) {
       try {
         const [h, c] = await Promise.all([fetchHealth(), fetchCities()]);
         setHealth(h);
         setCities(c);
-        await handleScore("lokoja", 6.76, 7.78);
+        setBoot({ status: "ready" });
+        return true;
       } catch {
-        setScoreError("Backend server offline. Start FastAPI on port 8000.");
+        setBoot({ status: "waking", attempt });
+        await sleep(attempt < 3 ? 3000 : 6000);
       }
     }
-    init();
-  }, [handleScore]);
+    setBoot({ status: "error", message: "The server did not respond. Try again in a minute." });
+    return false;
+  }, []);
 
-  const switchCity = async (nextCity: CityKey) => {
-    setActiveCity(nextCity);
-    if (nextCity === "makurdi" && activeLayer === "freq_7yr") {
-      setActiveLayer("flood_prob");
-    }
-    const preset = PRESET_POINTS[nextCity][0];
-    await handleScore(nextCity, preset.lon, preset.lat);
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const ok = await connect();
+      if (ok && !cancelled) {
+        const first = PRESETS.lokoja[0];
+        void handleScore("lokoja", first.lon, first.lat);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [connect, handleScore]);
+
+  const switchCity = (next: CityKey) => {
+    if (next === activeCity) return;
+    setActiveCity(next);
+    setScore(null);
+    setScoreError(null);
+    if (next === "makurdi" && activeLayer === "freq_7yr") setActiveLayer("flood_prob");
+    const first = PRESETS[next][0];
+    void handleScore(next, first.lon, first.lat);
   };
 
   const toggleBuildings = async () => {
     const next = !showBuildings;
     setShowBuildings(next);
+    setBuildingsError(false);
     if (next && !buildingsData) {
-      const geo = await fetchExposedBuildings(false);
+      setBuildingsLoading(true);
+      const geo = await fetchExposedBuildings();
+      setBuildingsLoading(false);
       if (geo) {
         setBuildingsData(geo);
       } else {
         setShowBuildings(false);
-        setScoreError("Could not load building footprints from server.");
+        setBuildingsError(true);
       }
     }
   };
 
-  const currentCityCfg = cities?.[activeCity];
+  const cityCfg = cities?.[activeCity];
+  const stats = cityCfg?.stats;
+  const isLokoja = activeCity === "lokoja";
+  const hasHistory = Boolean(cityCfg?.has_7yr_recurrence);
+  const highCutoff = health?.optimal_threshold ?? 0.474;
+  const legend = LEGENDS[activeLayer];
+
+  const selectedPin = useMemo(
+    () => (score ? { lon: score.lon, lat: score.lat, kind: pinKindOf(score) } : null),
+    [score]
+  );
+
+  const handleMapClick = useCallback(
+    (lon: number, lat: number) => {
+      void handleScore(activeCity, lon, lat);
+    },
+    [activeCity, handleScore]
+  );
+
+  const metrics: { label: string; value: string; note: string }[] = [];
+  if (stats) {
+    if (isLokoja) {
+      metrics.push({
+        label: "Cross-validated ROC-AUC",
+        value: stats.roc_auc.toFixed(3),
+        note: "4 spatial strips, one flood event",
+      });
+    }
+    metrics.push({
+      label: "PR-AUC",
+      value: stats.pr_auc.toFixed(3),
+      note: "Stricter when floods are rare",
+    });
+    metrics.push({
+      label: "River level",
+      value: `${stats.median_riverbed_m} m`,
+      note: "Median height above sea level",
+    });
+    if (isLokoja && stats.exposed_buildings_total != null) {
+      metrics.push({
+        label: "Exposed buildings",
+        value: stats.exposed_buildings_total.toLocaleString(),
+        note:
+          stats.buildings_hit_2022 != null
+            ? `Low-lying or hit in 2022 (${stats.buildings_hit_2022.toLocaleString()} hit)`
+            : "Low-lying or hit in 2022",
+      });
+    }
+  }
+
+  const status =
+    boot.status === "ready" ? { color: "#2ad882", text: "Live" } :
+    boot.status === "error" ? { color: "#ef4444", text: "Offline" } :
+    { color: "#f3c23c", text: "Connecting" };
+
+  const focusRing =
+    "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#f3c23c]";
 
   return (
-    <div className="min-h-screen bg-[#0d0e10] p-3 text-zinc-100 md:p-5">
-      <div className="mx-auto flex max-w-[1480px] flex-col overflow-visible rounded-[26px] border border-white/10 bg-[#141518] shadow-2xl lg:flex-row">
-        {/* 1. LEFT ICON RAIL: CLEAN ALIGNMENT + INSTANT HOVER TOOLTIPS + PULSING BEACON */}
-        <aside className="relative z-[2000] flex items-center justify-between border-b border-white/10 bg-[#111215] px-4 py-3 rounded-t-[26px] lg:w-16 lg:flex-col lg:rounded-l-[26px] lg:rounded-tr-none lg:border-b-0 lg:border-r lg:py-6">
-          <div className="flex items-center gap-3 lg:flex-col lg:gap-4">
-            <div className="group relative flex items-center justify-center">
-              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#f3c23c]/15 text-[#f3c23c] transition group-hover:bg-[#f3c23c]/25">
-                <Droplets className="h-5 w-5" />
-              </div>
-              <div className="pointer-events-none invisible opacity-0 transition-all duration-150 group-hover:visible group-hover:opacity-100 absolute left-0 top-12 z-[9999] whitespace-nowrap rounded-xl border border-white/20 bg-[#181a20] px-3 py-2 text-xs text-white shadow-2xl lg:left-14 lg:top-1/2 lg:-translate-y-1/2">
-                <div className="font-semibold text-[#f3c23c]">HydroVision AI</div>
-                <div className="text-[11px] text-zinc-300">Satellite Flood Monitoring</div>
-              </div>
+    <div className="min-h-dvh bg-[#0d0e10] p-3 text-zinc-100 sm:p-5">
+      <div className="mx-auto max-w-[1400px] rounded-[26px] border border-white/10 bg-[#141518] p-4 shadow-2xl sm:p-6 lg:p-7">
+        {/* Header */}
+        <header className="flex flex-wrap items-center justify-between gap-x-6 gap-y-4 border-b border-white/10 pb-5">
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-[#f3c23c]/15 text-[#f3c23c]">
+              <Droplets className="h-5 w-5" aria-hidden />
             </div>
-
-            <div className="hidden h-px w-6 bg-white/10 lg:block" />
-
-            <nav className="flex items-center gap-2.5 lg:flex-col lg:gap-3.5">
-              {/* Layer 1: AI Flood Risk */}
-              <div className="group relative flex items-center justify-center">
-                <button
-                  onClick={() => setActiveLayer("flood_prob")}
-                  aria-label="Predicted Flood Risk Map"
-                  className={`flex h-10 w-10 items-center justify-center rounded-xl transition ${
-                    activeLayer === "flood_prob"
-                      ? "bg-white text-black shadow"
-                      : "text-zinc-400 hover:bg-white/10 hover:text-white"
-                  }`}
-                >
-                  <Compass className="h-4 w-4" />
-                </button>
-                <div className="pointer-events-none invisible opacity-0 transition-all duration-150 group-hover:visible group-hover:opacity-100 absolute left-0 top-12 z-[9999] whitespace-nowrap rounded-xl border border-white/20 bg-[#181a20] px-3 py-2 text-xs text-white shadow-2xl lg:left-14 lg:top-1/2 lg:-translate-y-1/2">
-                  <div className="font-semibold text-[#f3c23c]">AI Flood Risk Map</div>
-                  <div className="text-[11px] text-zinc-300">Red = High chance of flooding</div>
-                </div>
-              </div>
-
-              {/* Layer 2: Past Floods */}
-              <div className="group relative flex items-center justify-center">
-                <button
-                  onClick={() => activeCity === "lokoja" && setActiveLayer("freq_7yr")}
-                  disabled={activeCity !== "lokoja"}
-                  aria-label="Past Flood History (2018-2024)"
-                  className={`flex h-10 w-10 items-center justify-center rounded-xl transition ${
-                    activeLayer === "freq_7yr"
-                      ? "bg-white text-black shadow"
-                      : "text-zinc-400 hover:bg-white/10 hover:text-white disabled:opacity-30"
-                  }`}
-                >
-                  <Activity className="h-4 w-4" />
-                </button>
-                <div className="pointer-events-none invisible opacity-0 transition-all duration-150 group-hover:visible group-hover:opacity-100 absolute left-0 top-12 z-[9999] whitespace-nowrap rounded-xl border border-white/20 bg-[#181a20] px-3 py-2 text-xs text-white shadow-2xl lg:left-14 lg:top-1/2 lg:-translate-y-1/2">
-                  <div className="font-semibold text-[#f3c23c]">Past Floods (2018–2024)</div>
-                  <div className="text-[11px] text-zinc-300">
-                    {activeCity === "lokoja"
-                      ? "7 years of real satellite flood history"
-                      : "Only available for Lokoja"}
-                  </div>
-                </div>
-              </div>
-
-              {/* Layer 3: Ground Height Above River */}
-              <div className="group relative flex items-center justify-center">
-                <button
-                  onClick={() => setActiveLayer("hand")}
-                  aria-label="Ground Height Above River"
-                  className={`flex h-10 w-10 items-center justify-center rounded-xl transition ${
-                    activeLayer === "hand"
-                      ? "bg-white text-black shadow"
-                      : "text-zinc-400 hover:bg-white/10 hover:text-white"
-                  }`}
-                >
-                  <Layers className="h-4 w-4" />
-                </button>
-                <div className="pointer-events-none invisible opacity-0 transition-all duration-150 group-hover:visible group-hover:opacity-100 absolute left-0 top-12 z-[9999] whitespace-nowrap rounded-xl border border-white/20 bg-[#181a20] px-3 py-2 text-xs text-white shadow-2xl lg:left-14 lg:top-1/2 lg:-translate-y-1/2">
-                  <div className="font-semibold text-[#f3c23c]">Ground Height Above River</div>
-                  <div className="text-[11px] text-zinc-300">Low-lying valleys near water channels</div>
-                </div>
-              </div>
-
-              {/* Layer 4: Buildings at Risk */}
-              <div className="group relative flex items-center justify-center">
-                <button
-                  onClick={toggleBuildings}
-                  disabled={activeCity !== "lokoja"}
-                  aria-label="Show Buildings at Risk"
-                  className={`flex h-10 w-10 items-center justify-center rounded-xl transition ${
-                    showBuildings
-                      ? "bg-[#f3c23c] text-black shadow"
-                      : "text-zinc-400 hover:bg-white/10 hover:text-white disabled:opacity-30"
-                  }`}
-                >
-                  <Building2 className="h-4 w-4" />
-                </button>
-                <div className="pointer-events-none invisible opacity-0 transition-all duration-150 group-hover:visible group-hover:opacity-100 absolute right-0 top-12 z-[9999] whitespace-nowrap rounded-xl border border-white/20 bg-[#181a20] px-3 py-2 text-xs text-white shadow-2xl lg:left-14 lg:right-auto lg:top-1/2 lg:-translate-y-1/2">
-                  <div className="font-semibold text-[#f3c23c]">Buildings &amp; Homes at Risk</div>
-                  <div className="text-[11px] text-zinc-300">
-                    {activeCity === "lokoja"
-                      ? "Red = Hit in 2022 • Yellow = Low-lying zone"
-                      : "Only available for Lokoja"}
-                  </div>
-                </div>
-              </div>
-            </nav>
+            <div className="min-w-0">
+              <h1 className="flex flex-wrap items-center gap-2 text-xl font-semibold tracking-tight text-white sm:text-2xl">
+                HydroVision
+                <span className="rounded-full border border-white/15 px-2.5 py-0.5 text-xs font-medium text-zinc-300">
+                  Model {health?.model_version?.toUpperCase() ?? "V4"}
+                </span>
+              </h1>
+              <p className="text-sm text-zinc-400">
+                Flood risk from satellite radar and terrain.{" "}
+                <span className="text-zinc-300">{stats?.name ?? "Lokoja (Niger–Benue Confluence)"}</span>
+              </p>
+            </div>
           </div>
 
-          {/* Pulsating Green Status Beacon */}
-          <div className="group relative flex h-10 w-10 items-center justify-center">
-            <span className="relative flex h-3 w-3 items-center justify-center">
-              {health && (
-                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#2ad882] opacity-75" />
-              )}
-              <span
-                className={`relative inline-flex h-2.5 w-2.5 rounded-full ${
-                  health
-                    ? "bg-[#2ad882] shadow-[0_0_8px_#2ad882]"
-                    : "bg-red-500 shadow-[0_0_8px_#ef4444]"
-                }`}
-              />
+          <div className="flex w-full flex-wrap items-center justify-between gap-3 sm:w-auto sm:justify-end">
+            <div
+              role="group"
+              aria-label="City"
+              className="flex rounded-full border border-white/10 bg-[#1b1d21] p-1 text-sm"
+            >
+              {(["lokoja", "makurdi"] as CityKey[]).map((c) => (
+                <button
+                  key={c}
+                  onClick={() => switchCity(c)}
+                  aria-pressed={activeCity === c}
+                  className={`min-h-10 rounded-full px-4 font-medium transition ${focusRing} ${
+                    activeCity === c ? "bg-[#f3c23c] text-black shadow-sm" : "text-zinc-300 hover:text-white"
+                  }`}
+                >
+                  {c === "lokoja" ? "Lokoja" : "Makurdi"}
+                  {c === "makurdi" && <span className="hidden sm:inline"> · new city test</span>}
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center gap-2 text-sm text-zinc-300" role="status">
+              <span className="h-2.5 w-2.5 rounded-full" style={{ background: status.color }} aria-hidden />
+              {status.text}
+            </div>
+          </div>
+        </header>
+
+        {boot.status !== "ready" && (
+          <div
+            role="status"
+            className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/10 bg-[#1b1d21] px-4 py-3 text-sm text-zinc-200"
+          >
+            <span>
+              {boot.status === "loading" && "Connecting to the model server…"}
+              {boot.status === "waking" &&
+                "The server is waking up. This can take up to a minute on the first visit."}
+              {boot.status === "error" && boot.message}
             </span>
-            <div className="pointer-events-none invisible opacity-0 transition-all duration-150 group-hover:visible group-hover:opacity-100 absolute right-0 top-12 z-[9999] whitespace-nowrap rounded-xl border border-white/20 bg-[#181a20] px-3 py-2 text-xs text-white shadow-2xl lg:left-14 lg:right-auto lg:top-1/2 lg:-translate-y-1/2">
-              {health ? "AI Server Connected (Live)" : "AI Server Offline"}
-            </div>
+            {boot.status === "error" && (
+              <button
+                onClick={() => void connect()}
+                className={`inline-flex min-h-10 items-center gap-2 rounded-full bg-[#f3c23c] px-4 font-semibold text-black ${focusRing}`}
+              >
+                <RefreshCw className="h-4 w-4" aria-hidden /> Try again
+              </button>
+            )}
           </div>
-        </aside>
+        )}
 
-        {/* 2. MAIN CONTENT CONTAINER (UNIFIED TOP HEADER + 2-COLUMN WORKSPACE) */}
-        <div className="flex flex-1 flex-col p-5 lg:p-7">
-          {/* UNIFIED TOP HEADER BAR (Proper F-Pattern UX Hierarchy) */}
-          <header className="flex flex-wrap items-center justify-between gap-4 border-b border-white/10 pb-5">
+        <main className="mt-5 grid grid-cols-1 gap-6 xl:grid-cols-12">
+          {/* Map column */}
+          <section className="flex min-w-0 flex-col gap-4 xl:col-span-7">
             <div>
-              <div className="flex items-center gap-2.5">
-                <h1 className="text-xl font-semibold tracking-tight text-white sm:text-2xl">
-                  HydroVision Flood Monitor
-                </h1>
-                <span className="rounded-full border border-[#2ad882]/40 bg-[#2ad882]/10 px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#2ad882]">
-                  AI Model {health?.model_version?.toUpperCase() || "V4"}
-                </span>
+              <div className="text-xs font-medium uppercase tracking-wider text-zinc-400">
+                {isLokoja ? "Land newly under water, October 2022" : "Model check on a city it never saw"}
               </div>
-              <p className="mt-0.5 text-xs text-zinc-400">
-                Active Region:{" "}
-                <span className="font-medium text-zinc-200">
-                  {currentCityCfg?.stats.name || "Lokoja (Niger–Benue Confluence)"}
+              <div className="mt-1 flex items-baseline gap-3">
+                <span className="text-5xl font-light tracking-tight text-white">
+                  {stats ? (isLokoja ? (stats.flooded_2022_km2 ?? "N/A") : stats.roc_auc.toFixed(3)) : "…"}
                 </span>
+                <span className="text-2xl font-light text-zinc-400">{isLokoja ? "km²" : "ROC-AUC"}</span>
+              </div>
+              <p className="mt-1 max-w-prose text-sm text-zinc-400">
+                {isLokoja
+                  ? "Mapped from Sentinel-1 radar: pixels at least 3 dB darker than the dry season and below −18 dB. Not field-verified."
+                  : "Scored against the same radar-derived flood map, not field surveys. The model was trained on Lokoja only."}
               </p>
             </div>
 
-            {/* Global Controls: City Switcher + Quick Landmark Jumpers */}
-            <div className="flex flex-wrap items-center gap-3">
-              <div className="hidden items-center gap-1.5 xl:flex">
-                <span className="mr-1 text-[11px] text-zinc-500">Jump to:</span>
-                {PRESET_POINTS[activeCity].map((pt) => (
-                  <button
-                    key={pt.label}
-                    onClick={() => handleScore(activeCity, pt.lon, pt.lat)}
-                    className="rounded-full border border-white/10 bg-[#1b1d21] px-3 py-1 text-[11px] text-zinc-300 transition hover:border-[#f3c23c]/60 hover:text-white"
-                  >
-                    {pt.label}
-                  </button>
-                ))}
+            {/* Controls */}
+            <div className="flex flex-wrap items-center gap-2">
+              <div
+                role="group"
+                aria-label="Map layer"
+                className="flex w-full overflow-x-auto rounded-full border border-white/10 bg-[#1b1d21] p-1 text-sm sm:w-auto"
+              >
+                {LAYERS.map(({ key, label }) => {
+                  const unavailable = key === "freq_7yr" && !hasHistory;
+                  return (
+                    <button
+                      key={key}
+                      disabled={unavailable}
+                      onClick={() => setActiveLayer(key)}
+                      aria-pressed={activeLayer === key}
+                      title={unavailable ? "Only available for Lokoja" : undefined}
+                      className={`min-h-10 flex-1 shrink-0 whitespace-nowrap rounded-full px-3.5 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 sm:flex-none ${focusRing} ${
+                        activeLayer === key ? "bg-white text-black" : "text-zinc-300 hover:text-white"
+                      }`}
+                    >
+                      {key === "hand" ? (
+                        <>
+                          <span className="sm:hidden">Above river</span>
+                          <span className="hidden sm:inline">{label}</span>
+                        </>
+                      ) : (
+                        label
+                      )}
+                    </button>
+                  );
+                })}
               </div>
 
-              <div className="flex rounded-full border border-white/10 bg-[#1b1d21] p-1 text-xs">
-                <button
-                  onClick={() => switchCity("lokoja")}
-                  className={`rounded-full px-3.5 py-1.5 font-medium transition ${
-                    activeCity === "lokoja"
-                      ? "bg-[#f3c23c] text-black shadow-sm"
-                      : "text-zinc-400 hover:text-white"
-                  }`}
-                >
-                  Lokoja City
-                </button>
-                <button
-                  onClick={() => switchCity("makurdi")}
-                  className={`rounded-full px-3.5 py-1.5 font-medium transition ${
-                    activeCity === "makurdi"
-                      ? "bg-[#f3c23c] text-black shadow-sm"
-                      : "text-zinc-400 hover:text-white"
-                  }`}
-                >
-                  Makurdi (New City Test)
-                </button>
-              </div>
+              <label
+                className={`flex min-h-10 items-center gap-2 rounded-full border border-white/10 bg-[#1b1d21] px-3.5 text-sm text-zinc-300 ${
+                  activeLayer === "flood_prob" ? "" : "opacity-40"
+                }`}
+                title={activeLayer === "flood_prob" ? undefined : "This filter only applies to the flood risk layer"}
+              >
+                <SlidersHorizontal className="h-4 w-4 text-zinc-400" aria-hidden />
+                <span className="whitespace-nowrap">Hide below {Math.round(minProbDraft * 100)}%</span>
+                <input
+                  type="range"
+                  min={0.05}
+                  max={0.75}
+                  step={0.05}
+                  value={minProbDraft}
+                  disabled={activeLayer !== "flood_prob"}
+                  onChange={(e) => setMinProbDraft(parseFloat(e.target.value))}
+                  aria-label="Hide map cells below this flood probability"
+                  className={`h-8 w-24 accent-[#f3c23c] sm:w-28 ${focusRing}`}
+                />
+              </label>
+
+              <button
+                onClick={() => void toggleBuildings()}
+                disabled={!isLokoja || buildingsLoading}
+                aria-pressed={showBuildings}
+                title={isLokoja ? undefined : "Building footprints are only available for Lokoja"}
+                className={`inline-flex min-h-10 items-center gap-2 rounded-full border px-3.5 text-sm font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${focusRing} ${
+                  showBuildings
+                    ? "border-[#f3c23c] bg-[#f3c23c] text-black"
+                    : "border-white/10 bg-[#1b1d21] text-zinc-300 hover:text-white"
+                }`}
+              >
+                <Building2 className="h-4 w-4" aria-hidden />
+                {buildingsLoading ? "Loading buildings…" : showBuildings ? "Hide buildings" : "Show buildings"}
+              </button>
             </div>
-          </header>
 
-          {/* 2-COLUMN WORKSPACE BELOW HEADER */}
-          <main className="mt-5 grid flex-1 grid-cols-1 gap-6 lg:grid-cols-12">
-            {/* LEFT COLUMN: HEADLINE KPI + INTERACTIVE MAP + SUMMARY METRICS */}
-            <section className="flex flex-col justify-between lg:col-span-6">
-              <div>
-                <div className="text-[11px] font-medium uppercase tracking-wider text-zinc-400">
-                  {activeCity === "lokoja"
-                    ? "Total Land Flooded in October 2022"
-                    : "AI Accuracy on Untrained City (Makurdi)"}
-                </div>
-                <div className="mt-1 flex items-baseline gap-3">
-                  <span className="text-5xl font-light tracking-tight text-white">
-                    {activeCity === "lokoja" ? "131.6" : "93.2"}
-                  </span>
-                  <span className="text-3xl font-light text-zinc-400">
-                    {activeCity === "lokoja" ? "km²" : "% accuracy"}
-                  </span>
-                </div>
+            {buildingsError && (
+              <p role="alert" className="text-sm text-red-300">
+                Could not load building footprints from the server.
+              </p>
+            )}
 
-                {/* Map Layer Pill Bar + Risk Sensitivity Filter */}
-                <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-1 rounded-full border border-white/10 bg-[#1b1d21] p-1 text-[11px]">
-                    {(["flood_prob", "freq_7yr", "hand"] as OverlayLayer[]).map((lyr) => {
-                      const disabled = lyr === "freq_7yr" && activeCity !== "lokoja";
+            {/* Presets */}
+            <div className="-mx-1 flex snap-x gap-2 overflow-x-auto px-1 pb-1">
+              <span className="flex shrink-0 items-center pr-1 text-sm text-zinc-400">Try:</span>
+              {PRESETS[activeCity].map((pt) => (
+                <button
+                  key={pt.label}
+                  onClick={() => void handleScore(activeCity, pt.lon, pt.lat)}
+                  className={`min-h-10 shrink-0 snap-start rounded-full border border-white/10 bg-[#1b1d21] px-4 text-sm text-zinc-200 transition hover:border-[#f3c23c]/60 hover:text-white ${focusRing}`}
+                >
+                  {pt.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Map */}
+            <div className="relative h-[52svh] min-h-[320px] max-h-[560px] w-full xl:h-[600px] xl:max-h-none">
+              {cityCfg ? (
+                <FloodMap
+                  city={activeCity}
+                  cityConfig={cityCfg}
+                  layer={activeLayer}
+                  minProb={minProb}
+                  showBuildings={showBuildings}
+                  buildingsGeoJson={buildingsData}
+                  selectedPin={selectedPin}
+                  onMapClick={handleMapClick}
+                />
+              ) : (
+                <div className="flex h-full items-center justify-center rounded-2xl border border-white/10 bg-[#181a1e] px-6 text-center text-sm text-zinc-400">
+                  {boot.status === "error" ? "The map needs the server to be running." : "Waiting for the server…"}
+                </div>
+              )}
+
+              {/* Compact result for small screens, so a tap shows something without scrolling */}
+              {score && (
+                <a
+                  href="#spot-report"
+                  className="absolute inset-x-3 bottom-8 z-10 flex items-center justify-between gap-3 rounded-xl border border-white/15 bg-[#121316]/95 px-3 py-2 text-sm backdrop-blur xl:hidden"
+                >
+                  <span className="flex shrink-0 items-center gap-2">
+                    <span
+                      className="h-3 w-3 shrink-0 rounded-full"
+                      style={{ background: PIN_COLORS[pinKindOf(score)] }}
+                      aria-hidden
+                    />
+                    <span className="font-semibold">{PIN_LABELS[pinKindOf(score)]}</span>
+                  </span>
+                  <span className="min-w-0 truncate text-zinc-300">
+                    {score.on_river_channel
+                      ? "Permanent water"
+                      : `${formatProbability(score.flood_probability)} · ${score.hand_m} m above river`}
+                  </span>
+                  <span className="shrink-0 text-zinc-400" aria-label="See details below">
+                    ↓
+                  </span>
+                </a>
+              )}
+            </div>
+
+            {/* Legend */}
+            <div className="text-sm text-zinc-300">
+              <div className="flex items-center gap-3">
+                <span className="shrink-0 text-xs text-zinc-400">{legend.left}</span>
+                <div className="h-2.5 w-full max-w-xs rounded-full" style={{ background: legend.gradient }} aria-hidden />
+                <span className="shrink-0 text-xs text-zinc-400">{legend.right}</span>
+              </div>
+              {legend.note && <p className="mt-1 text-xs text-zinc-400">{legend.note}</p>}
+              {showBuildings && isLokoja && (
+                <p className="mt-1 text-xs text-zinc-400">
+                  Red buildings are inside the October 2022 flood; amber ones are under 5 m above the river. OpenStreetMap
+                  footprints on 90 m terrain, so treat them as indicative.
+                </p>
+              )}
+            </div>
+
+            {/* Metrics */}
+            <dl className="grid grid-cols-2 gap-4 border-t border-white/10 pt-4 sm:grid-cols-4">
+              {metrics.map((m) => (
+                <div key={m.label}>
+                  <dt className="text-xs text-zinc-400">{m.label}</dt>
+                  <dd className="mt-1 text-lg font-semibold text-white">{m.value}</dd>
+                  <dd className="text-xs text-zinc-400">{m.note}</dd>
+                </div>
+              ))}
+            </dl>
+          </section>
+
+          {/* Result column */}
+          <section className="flex min-w-0 flex-col gap-5 xl:col-span-5">
+            <div id="spot-report" className="scroll-mt-4">
+              <SpotReport
+                score={score}
+                loading={loadingScore}
+                error={scoreError}
+                cityHasHistory={hasHistory}
+              />
+            </div>
+
+            {/* How this works */}
+            <section className="rounded-[22px] bg-[#eaeaea] p-5 text-zinc-900 shadow-lg">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-white text-zinc-900 shadow-sm">
+                  <ShieldCheck className="h-4 w-4" aria-hidden />
+                </div>
+                <h2 className="text-lg font-semibold tracking-tight text-zinc-950">How this works</h2>
+              </div>
+
+              <dl className="mt-4 grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-sm">
+                <dt className="text-zinc-600">Flood map</dt>
+                <dd className="text-right font-medium">Sentinel-1 radar, Oct 2022 vs dry season</dd>
+                <dt className="text-zinc-600">Model</dt>
+                <dd className="text-right font-medium">Gradient boosting + ExtraTrees blend</dd>
+                <dt className="text-zinc-600">Inputs</dt>
+                <dd className="text-right font-medium">Terrain features and a dry-season radar image</dd>
+                <dt className="text-zinc-600">Raw elevation</dt>
+                <dd className="text-right font-medium">Not used as an input</dd>
+                <dt className="text-zinc-600">High risk from</dt>
+                <dd className="text-right font-mono font-medium">{(highCutoff * 100).toFixed(1)}%</dd>
+                <dt className="text-zinc-600">Moderate risk from</dt>
+                <dd className="text-right font-mono font-medium">{(MODERATE_CUTOFF * 100).toFixed(0)}%</dd>
+              </dl>
+
+              <details className="mt-4 text-sm">
+                <summary className={`cursor-pointer font-semibold text-zinc-900 ${focusRing}`}>
+                  Limits you should know
+                </summary>
+                <ul className="mt-2 list-disc space-y-1.5 pl-5 text-zinc-800">
+                  <li>Scores measure agreement with a radar flood map of one event, not field surveys.</li>
+                  <li>Lokoja is in-sample. Makurdi is the real out-of-sample test.</li>
+                  <li>A new area needs a dry-season radar image as well as terrain.</li>
+                  <li>Radar can miss floods among dense buildings and under trees.</li>
+                  <li>This is a historical risk estimate, not a forecast.</li>
+                </ul>
+              </details>
+            </section>
+
+            {/* Consistency check */}
+            <section className="honeycomb-dark rounded-[22px] border border-white/10 p-5 sm:p-6">
+              <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                Consistency check, 2018 to 2024
+              </div>
+              <h2 className="mt-0.5 text-base font-medium text-zinc-200">
+                Average model risk by flood history
+              </h2>
+
+              {stats?.recurrence_check && stats.recurrence_check.groups.length > 0 ? (
+                <>
+                  <div
+                    key={`bars-${activeCity}`}
+                    className="mt-5 grid grid-cols-3 items-end gap-3"
+                  >
+                    {stats.recurrence_check.groups.map((g, i) => {
+                      const value = g.mean_prob ?? 0;
+                      const last = i === stats.recurrence_check!.groups.length - 1;
                       return (
-                        <button
-                          key={lyr}
-                          disabled={disabled}
-                          onClick={() => setActiveLayer(lyr)}
-                          className={`rounded-full px-2.5 py-1 font-medium transition ${
-                            activeLayer === lyr
-                              ? "bg-white text-black"
-                              : "text-zinc-400 hover:text-white disabled:opacity-30"
-                          }`}
-                        >
-                          {lyr === "flood_prob"
-                            ? "Flood Risk"
-                            : lyr === "freq_7yr"
-                            ? "Past Floods"
-                            : "Ground Height"}
-                        </button>
+                        <div key={g.label} className="flex flex-col">
+                          <div className="mb-1 text-right">
+                            <div className={`text-xl font-semibold ${last ? "text-[#2ad882]" : "text-zinc-200"}`}>
+                              {g.mean_prob == null ? "N/A" : `${(value * 100).toFixed(1)}%`}
+                            </div>
+                          </div>
+                          <div className="flex h-32 items-end">
+                            <div
+                              style={{ height: `${Math.max(3, value * 100)}%` }}
+                              className={`animate-bar-rise w-full rounded-t-lg border-t-2 bg-gradient-to-b to-transparent ${
+                                last
+                                  ? "border-[#2ad882] from-[#2ad882]/35"
+                                  : "border-zinc-400 from-zinc-400/25"
+                              }`}
+                            />
+                          </div>
+                          <div className="mt-2 text-xs leading-snug text-zinc-300">{g.label}</div>
+                          <div className="text-xs text-zinc-400">{g.cells.toLocaleString()} cells</div>
+                        </div>
                       );
                     })}
                   </div>
-
-                  <div className="flex items-center gap-2 rounded-full border border-white/10 bg-[#1b1d21] px-3 py-1 text-[11px] text-zinc-300">
-                    <SlidersHorizontal className="h-3 w-3 text-zinc-400" />
-                    <span>Hide Risk &lt; {(minProb * 100).toFixed(0)}%</span>
-                    <input
-                      type="range"
-                      min={0.05}
-                      max={0.75}
-                      step={0.05}
-                      value={minProb}
-                      onChange={(e) => setMinProb(parseFloat(e.target.value))}
-                      className="h-1 w-14 accent-[#f3c23c]"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              {/* Interactive Map */}
-              <div className="my-4 h-[330px] w-full sm:h-[360px]">
-                {currentCityCfg ? (
-                  <FloodMap
-                    city={activeCity}
-                    cityConfig={currentCityCfg}
-                    layer={activeLayer}
-                    minProb={minProb}
-                    showBuildings={showBuildings}
-                    buildingsGeoJson={buildingsData}
-                    selectedPin={
-                      score
-                        ? { lon: score.lon, lat: score.lat, risk: score.risk_level }
-                        : null
-                    }
-                    onMapClick={(lon, lat) => handleScore(activeCity, lon, lat)}
-                  />
-                ) : (
-                  <div className="flex h-full items-center justify-center rounded-2xl border border-white/10 bg-[#181a1e] text-xs text-zinc-400">
-                    Waiting for FastAPI (`uvicorn api.main:app --port 8000`)...
-                  </div>
-                )}
-              </div>
-
-              {/* Bottom 3-Column Metrics */}
-              <div className="grid grid-cols-3 gap-4 border-t border-white/10 pt-4">
-                <div>
-                  <div className="text-[11px] text-zinc-400">AI Accuracy Score</div>
-                  <div className="mt-1 text-sm font-semibold text-white">
-                    {currentCityCfg ? `${(currentCityCfg.stats.roc_auc * 100).toFixed(1)}%` : "94.9%"}{" "}
-                    <span className="text-xs font-normal text-[#2ad882]">(Validated)</span>
-                  </div>
-                </div>
-
-                <div>
-                  <div className="text-[11px] text-zinc-400">River Channel Height</div>
-                  <div className="mt-1 text-sm font-semibold text-white">
-                    {currentCityCfg?.stats.median_riverbed_m ?? 35.0} m above sea
-                  </div>
-                </div>
-
-                <div>
-                  <div className="text-[11px] text-zinc-400">Buildings at Risk</div>
-                  <div className="mt-1 text-sm font-semibold text-white">
-                    {activeCity === "lokoja" ? "6,669 (206 Hit '22)" : "Terrain Only"}
-                  </div>
-                </div>
-              </div>
+                  <p className="mt-4 border-t border-white/10 pt-3 text-xs leading-relaxed text-zinc-400">
+                    Land that flooded more often should score higher, and it does. This is a sanity check, not
+                    independent validation: the 2018 to 2024 history includes 2022, the year the model learned from.
+                    Permanent water (flooded all 7 years) is left out.
+                  </p>
+                </>
+              ) : (
+                <p className="mt-4 text-sm text-zinc-400">
+                  {isLokoja
+                    ? "Waiting for the server…"
+                    : "Past-flood history is only available for Lokoja, so this check can't run for Makurdi."}
+                </p>
+              )}
             </section>
+          </section>
+        </main>
 
-            {/* RIGHT COLUMN: BENTO CARDS (SAME SIGNATURE COLORS, CLEAN TYPOGRAPHIC SCALE) */}
-            <section className="flex flex-col gap-5 lg:col-span-6">
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                {/* CARD 1 (AMBER HONEYCOMB): CLICKED LOCATION REPORT */}
-                <div className="honeycomb-gold flex flex-col justify-between rounded-[22px] p-5 text-zinc-950 shadow-lg">
-                  <div>
-                    <div className="flex items-center justify-between">
-                      <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-white/90 text-zinc-900 shadow-sm">
-                        <Crosshair className="h-4 w-4" />
-                      </div>
-                      <span className="rounded-full bg-black/85 px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-[#f3c23c]">
-                        {loadingScore ? "CHECKING..." : `DANGER: ${score?.risk_level || "HIGH"}`}
-                      </span>
-                    </div>
-
-                    <div className="mt-4">
-                      <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-800/75">
-                        LIVE PIN INSPECTOR
-                      </div>
-                      <h2 className="text-lg font-semibold tracking-tight text-zinc-950">
-                        Clicked Spot Report
-                      </h2>
-                    </div>
-
-                    {scoreError ? (
-                      <p className="mt-3 text-xs font-medium text-red-900">{scoreError}</p>
-                    ) : score ? (
-                      <div className="mt-3 space-y-1.5 text-xs font-medium text-zinc-900">
-                        <div className="flex justify-between">
-                          <span className="opacity-75">GPS Location</span>
-                          <span className="font-mono font-semibold">
-                            {score.lat.toFixed(4)}°N, {score.lon.toFixed(4)}°E
-                          </span>
-                        </div>
-                        <div className="flex justify-between">
-                          <span className="opacity-75">Chance of Flooding</span>
-                          <span className="font-bold">
-                            {score.flood_probability !== null
-                              ? `${(score.flood_probability * 100).toFixed(1)}%`
-                              : "N/A"}
-                          </span>
-                        </div>
-                        <div className="flex justify-between">
-                          <span className="opacity-75">Height Above River</span>
-                          <span className="font-semibold">
-                            {score.hand_m} m ({score.elevation_m} m ASL)
-                          </span>
-                        </div>
-                        {score.recurrence_7yr_pct !== null && (
-                          <div className="flex justify-between">
-                            <span className="opacity-75">Flooded in Past 7 Yrs</span>
-                            <span className="font-semibold">
-                              {score.recurrence_7yr_pct}% of years
-                            </span>
-                          </div>
-                        )}
-                      </div>
-                    ) : null}
-                  </div>
-
-                  <button
-                    onClick={() => {
-                      const nextPt = PRESET_POINTS[activeCity][1];
-                      handleScore(activeCity, nextPt.lon, nextPt.lat);
-                    }}
-                    className="mt-5 w-full rounded-xl border border-zinc-950/25 bg-white/40 py-2.5 text-xs font-semibold text-zinc-950 backdrop-blur transition hover:bg-white/65"
-                  >
-                    Check Main River Channel
-                  </button>
-                </div>
-
-                {/* CARD 2 (OFF-WHITE): AI RELIABILITY & URBAN IMPACT */}
-                <div className="flex flex-col justify-between rounded-[22px] bg-[#eaeaea] p-5 text-zinc-900 shadow-lg">
-                  <div>
-                    <div className="flex items-center justify-between">
-                      <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-white text-zinc-900 shadow-sm">
-                        <ShieldCheck className="h-4 w-4" />
-                      </div>
-                      <span className="rounded-full bg-[#2ad882] px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-zinc-950">
-                        PORTABLE AI
-                      </span>
-                    </div>
-
-                    <div className="mt-4">
-                      <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                        SYSTEM TRUST &amp; EXPOSURE
-                      </div>
-                      <h2 className="text-lg font-semibold tracking-tight text-zinc-950">
-                        Model &amp; Building Impact
-                      </h2>
-                    </div>
-
-                    <div className="mt-3 space-y-1.5 text-xs">
-                      <div className="flex items-center justify-between">
-                        <span className="text-zinc-600">Prediction Engine</span>
-                        <span className="font-semibold text-zinc-950">
-                          Tree Ensemble (v4)
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between">
-                        <span className="text-zinc-600">Altitude Bias</span>
-                        <span className="font-semibold text-zinc-950">
-                          Removed (0% Leak)
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between">
-                        <span className="text-zinc-600">High-Risk Cutoff</span>
-                        <span className="font-mono font-semibold text-zinc-950">
-                          {((health?.optimal_threshold ?? 0.474) * 100).toFixed(1)}%
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <button
-                    onClick={toggleBuildings}
-                    disabled={activeCity !== "lokoja"}
-                    className={`mt-5 w-full rounded-xl py-2.5 text-xs font-semibold transition ${
-                      showBuildings
-                        ? "bg-zinc-950 text-[#f3c23c]"
-                        : "bg-zinc-950 text-white hover:bg-zinc-800 disabled:opacity-40"
-                    }`}
-                  >
-                    {activeCity !== "lokoja"
-                      ? "Buildings Only in Lokoja"
-                      : showBuildings
-                      ? "Hide At-Risk Buildings"
-                      : "Highlight 6,669 At-Risk Buildings"}
-                  </button>
-                </div>
-              </div>
-
-              {/* CARD 3 (DARK HONEYCOMB): PAST FLOOD CALIBRATION CHART */}
-              {/* CARD 3 (DARK HONEYCOMB): ANIMATED HISTORICAL VALIDATION CHART */}
-              <div className="honeycomb-dark flex flex-1 flex-col justify-between rounded-[22px] border border-white/10 p-6">
-                <div className="flex items-start justify-between">
-                  <div key={`header-${activeCity}`} className="animate-float-in">
-                    <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                      HISTORICAL VALIDATION (2018–2024)
-                    </div>
-                    <h2 className="mt-0.5 text-base font-medium text-zinc-200">
-                      Average AI Risk Score on Repeatedly Flooded Land
-                    </h2>
-                    <div className="mt-2 flex items-baseline gap-2">
-                      <span className="text-4xl font-light text-white sm:text-5xl">
-                        71.5
-                      </span>
-                      <span className="text-xl font-light text-zinc-400">% predicted risk</span>
-                    </div>
-                  </div>
-
-                  <div className="flex h-8 w-8 items-center justify-center rounded-full border border-white/15 text-xs text-zinc-400">
-                    <MapPin className="h-4 w-4" />
-                  </div>
-                </div>
-
-                {/* STAGGERED RISING BARS + INTERACTIVE HOVER LIFT */}
-                <div
-                  key={`bars-${activeCity}`}
-                  className="mt-6 grid grid-cols-3 items-end gap-4 pt-2"
-                >
-                  {/* Bar 1: Dry High Ground */}
-                  <div className="group cursor-default transition-transform duration-300 hover:-translate-y-1">
-                    <div
-                      style={{ animationDelay: "80ms" }}
-                      className="animate-float-in mb-2 text-right"
-                    >
-                      <div className="text-lg font-medium text-zinc-300 transition-colors group-hover:text-white">
-                        4.6%
-                      </div>
-                      <div className="text-[10px] text-zinc-500">Dry High Ground</div>
-                    </div>
-                    <div
-                      style={{ animationDelay: "60ms" }}
-                      className="animate-bar-rise h-10 rounded-t-lg border-t-2 border-zinc-500 bg-gradient-to-b from-zinc-500/25 to-transparent transition-all duration-300 group-hover:border-zinc-300 group-hover:from-zinc-400/40"
-                    />
-                  </div>
-
-                  {/* Bar 2: Floods Sometimes */}
-                  <div className="group cursor-default transition-transform duration-300 hover:-translate-y-1">
-                    <div
-                      style={{ animationDelay: "200ms" }}
-                      className="animate-float-in mb-2 text-right"
-                    >
-                      <div className="text-lg font-medium text-zinc-200 transition-colors group-hover:text-white">
-                        47.7%
-                      </div>
-                      <div className="text-[10px] text-zinc-400">Floods Sometimes</div>
-                    </div>
-                    <div
-                      style={{ animationDelay: "180ms" }}
-                      className="animate-bar-rise h-20 rounded-t-lg border-t-2 border-zinc-300 bg-gradient-to-b from-zinc-400/25 to-transparent transition-all duration-300 group-hover:border-white group-hover:from-zinc-300/45"
-                    />
-                  </div>
-
-                  {/* Bar 3: Floods Almost Every Year */}
-                  <div className="group cursor-default transition-transform duration-300 hover:-translate-y-1.5">
-                    <div
-                      style={{ animationDelay: "320ms" }}
-                      className="animate-float-in mb-2 text-right"
-                    >
-                      <div className="text-xl font-semibold text-[#2ad882] transition-all group-hover:drop-shadow-[0_0_8px_rgba(42,216,130,0.6)]">
-                        71.5%
-                      </div>
-                      <div className="text-[10px] text-[#2ad882]/80">Floods Almost Every Yr</div>
-                    </div>
-                    <div
-                      style={{ animationDelay: "300ms" }}
-                      className="animate-bar-rise h-28 rounded-t-lg border-t-2 border-[#2ad882] bg-gradient-to-b from-[#2ad882]/35 to-transparent transition-all duration-300 group-hover:from-[#2ad882]/55 group-hover:shadow-[0_-6px_20px_rgba(42,216,130,0.25)]"
-                    />
-                  </div>
-                </div>
-
-                <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-white/10 pt-3">
-                  <div className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-[#1c1e22] px-3 py-1 text-xs text-zinc-300">
-                    <Globe2 className="h-3.5 w-3.5 text-[#2ad882]" />
-                    <span>
-                      {activeCity === "lokoja"
-                        ? "Verified on 7 Yrs of Satellite Data"
-                        : "Makurdi Portability Check"}
-                    </span>
-                  </div>
-                  <span className="text-[11px] text-zinc-400">
-                    Higher bars = AI assigns higher risk to known flood zones
-                  </span>
-                </div>
-              </div>
-            </section>
-          </main>
-        </div>
+        <footer className="mt-6 border-t border-white/10 pt-4 text-xs leading-relaxed text-zinc-400">
+          Sources: Sentinel-1 radar (ESA Copernicus), MERIT Hydro height above river, OpenStreetMap buildings,
+          CARTO basemap. An educational portfolio project. Not for evacuation or planning decisions.
+        </footer>
       </div>
     </div>
   );

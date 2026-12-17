@@ -1,21 +1,23 @@
-.git
-.gitignore
-web/
-notebooks/
-tests/
-docs/
-outputs/
-.venv/
-.ipynb_checkpoints/
-.pytest_cache/
+# Python
 __pycache__/
-*.pyc
-*.ipynb
-.env*
-data/raw/
-data/processed/*_s1_flood_2022.tif
-data/processed/synthetic_dem.tif
-# Files the API needs (everything else in data/ and models/ stays ignored)
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
+.venv/
+.venv-api/
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Data and models: only what the app and README need are tracked
+data/raw/*
+data/processed/*
+models/*
+outputs/maps/*
+!**/.gitkeep
 !data/processed/lokoja_terrain.tif
 !data/processed/lokoja_flood_prob.tif
 !data/processed/lokoja_flood_freq_2018_2024.tif
@@ -23,14 +25,15 @@ data/processed/synthetic_dem.tif
 !data/processed/makurdi_flood_prob.tif
 !data/processed/lokoja_exposed_buildings.geojson
 !data/processed/lokoja_flood_2022.geojson
-!models/lokoja_hgb_flood.joblib
-
-# Backup of the flood extents (see the Gemini section below)
 !data/processed/lokoja_s1_flood_2022.tif
 !data/processed/makurdi_s1_flood_2022.tif
+!models/lokoja_hgb_flood.joblib
 
-# Not for git
+# Notebook cache (OpenStreetMap downloads)
 notebooks/cache/
-.ipynb_checkpoints/
-.pytest_cache/
-.venv-api/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

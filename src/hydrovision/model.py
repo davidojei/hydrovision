@@ -9,6 +9,7 @@ import rasterio
 
 from .features import FEATURES_V4, align_band_to_grid, build_v4_features
 
+MODERATE_CUTOFF = 0.25
 
 def load_model_artifact(model_path: str | Path) -> dict[str, Any]:
     """Load the serialized HydroVision flood susceptibility model artifact."""
@@ -97,9 +98,9 @@ def score_point(
         prob_clean = None
     else:
         prob_clean = round(prob, 3)
-        if prob >= threshold or hand < 3.0:
+        if prob >= threshold:
             risk = "HIGH"
-        elif prob >= 0.25 or hand < 8.0:
+        elif prob >= MODERATE_CUTOFF:
             risk = "MODERATE"
         else:
             risk = "LOW"
